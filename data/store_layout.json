@@ -1,0 +1,26 @@
+{
+  "stores": {
+    "STORE_BLR_002": {
+      "store_id": "STORE_BLR_002",
+      "store_name": "Bengaluru Indiranagar Outlet",
+      "zones": [
+        {
+          "zone_id": "SKINCARE",
+          "zone_name": "Skincare Zone",
+          "camera_coverage": ["CAM_FLOOR_01"],
+          "sku_zone": "MOISTURISER",
+          "coordinates": [[10, 10], [50, 10], [50, 50], [10, 50]]
+        },
+        {
+          "zone_id": "BILLING",
+          "zone_name": "Checkout Counter",
+          "camera_coverage": ["CAM_BILLING_01"],
+          "sku_zone": null,
+          "coordinates": [[60, 60], [90, 60], [90, 90], [60, 90]],
+          "queue_polygon": [[60, 60], [75, 60], [75, 90], [60, 90]]
+        }
+      ],
+      "open_hours": "10:00-22:00"
+    }
+  }
+}

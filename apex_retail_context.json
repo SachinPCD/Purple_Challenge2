@@ -1,0 +1,811 @@
+{
+  "_meta": {
+    "title": "Apex Retail Store Intelligence — Master Build Context",
+    "version": "1.0.0",
+    "competition": "Purplle Tech Challenge 2026 — Round 2",
+    "last_updated": "2026-05-30",
+    "purpose": "Complete machine-readable build guide. ANY AI model (Gemini, GPT-4, Claude, Copilot) can ingest this file at ANY stage of the build — beginning, middle, or end — and continue work correctly. Treat every section as a contract between team members and the AI assistant.",
+    "how_to_use": {
+      "start_fresh": "Say: 'Read this entire context.json and begin implementing Stage {N}. Ask me nothing — infer from the file.'",
+      "resume_mid_build": "Say: 'Read context.json. I have completed {list completed stages}. My current blocker is {blocker}. Continue from there.'",
+      "debug_mode": "Say: 'Read context.json. My failing test is {test name}. Diagnose against the spec and fix.'",
+      "generate_docs": "Say: 'Read context.json and generate DESIGN.md and CHOICES.md exactly matching the scoring rubric.'"
+    }
+  },
+
+  "competition_summary": {
+    "total_points": 110,
+    "bonus_points": 10,
+    "submission_deliverables": ["git_repo_link", "DESIGN.md", "CHOICES.md"],
+    "acceptance_gate": [
+      "docker compose up starts API — zero manual steps after git clone",
+      "README explains how to run detection pipeline against clips",
+      "POST /events/ingest returns non-5xx",
+      "GET /stores/STORE_BLR_002/metrics returns valid JSON",
+      "DESIGN.md and CHOICES.md both exist and exceed 250 words each"
+    ],
+    "scoring_rubric": {
+      "A_detection_entry_exit_accuracy": 10,
+      "A_staff_exclusion_reentry_group_handling": 10,
+      "A_schema_compliance_event_quality": 10,
+      "B_api_endpoint_correctness": 20,
+      "B_funnel_accuracy_session_deduplication": 10,
+      "B_anomaly_detection": 5,
+      "C_containerisation_readme": 5,
+      "C_structured_logs_health_endpoint": 5,
+      "C_test_coverage_edge_cases": 10,
+      "D_ai_usage_depth": 15,
+      "E_live_dashboard_bonus": 10
+    },
+    "north_star_metric": "Offline Store Conversion Rate = visitors_who_purchased / total_unique_visitors_in_session_window"
+  },
+
+  "dataset_contract": {
+    "video_clips": {
+      "stores": 5,
+      "cameras_per_store": 3,
+      "duration_per_clip_minutes": 20,
+      "total_per_store_hours": 1,
+      "resolution": "1080p",
+      "fps": 15,
+      "anonymisation": "full_face_blur_applied_to_every_frame",
+      "camera_ids": {
+        "pattern": "CAM_ENTRY_01 | CAM_FLOOR_01 | CAM_BILLING_01",
+        "entry_camera": "covers entry/exit threshold — primary for ENTRY/EXIT events",
+        "floor_camera": "covers main floor zones — partially overlaps with entry camera",
+        "billing_camera": "covers billing counter and queue area"
+      }
+    },
+    "ancillary_files": {
+      "store_layout.json": "zone definitions: zone_id, zone_name, camera_coverage, open_hours, sku_zone",
+      "pos_transactions.csv": "columns: store_id, transaction_id, timestamp (ISO-8601 UTC), basket_value_inr",
+      "sample_events.jsonl": "200 reference events validating your schema output",
+      "assertions.py": "10 test assertions your API must pass (not the full hidden suite)"
+    },
+    "pos_correlation_rule": "A visitor who was in the billing zone in the 5-minute window BEFORE a transaction timestamp counts as a converted visitor for that session. No customer_id — correlation is time-window + store only.",
+    "known_edge_cases": {
+      "group_entry": {
+        "description": "2-4 people entering simultaneously through same door",
+        "required_handling": "Emit N separate ENTRY events, not 1",
+        "implementation_note": "Use IoU-based separation on bounding boxes at entry line crossing. If IoU > 0.3, treat as separate detections with individual ByteTrack IDs."
+      },
+      "staff_movement": {
+        "description": "Staff identifiable by uniform move through all zones regularly",
+        "required_handling": "is_staff=true flag on all their events; EXCLUDE from all customer metrics",
+        "implementation_note": "Use color histogram clustering on torso region. Staff typically have uniform-colored tops. Persist staff_ids in a set per store session. Optionally use a VLM prompt for ambiguous cases."
+      },
+      "re_entry": {
+        "description": "Same customer exits and re-enters — same physical person, new visit?",
+        "required_handling": "Re-ID must match the person; emit REENTRY event NOT second ENTRY",
+        "implementation_note": "After EXIT, hold visitor embedding in a 5-minute re-entry buffer keyed by visitor_id. If new ENTRY embedding cosine_similarity > 0.82 against buffer, emit REENTRY and reuse same visitor_id."
+      },
+      "partial_occlusion": {
+        "description": "People partially obscured by displays or other customers",
+        "required_handling": "Degrade confidence score gracefully; do NOT drop the event",
+        "implementation_note": "Set confidence = bbox_confidence * visibility_ratio where visibility_ratio = visible_bbox_area / expected_full_person_area. Emit event with lowered confidence value."
+      },
+      "billing_queue_buildup": {
+        "description": "Queue forms, deepens, partially disperses during billing clip",
+        "required_handling": "Track queue_depth integer; emit BILLING_QUEUE_JOIN and BILLING_QUEUE_ABANDON",
+        "implementation_note": "Define a virtual queue polygon in billing zone. Count persons whose centroid is inside polygon. queue_depth = current count. On person leaving polygon without subsequent POS in 5min → BILLING_QUEUE_ABANDON."
+      },
+      "empty_store_periods": {
+        "description": "5-10 minute windows with zero customers",
+        "required_handling": "API must return 0-counts not null, not crash",
+        "implementation_note": "Default all metric fields to 0/0.0/[] on zero-traffic windows. Never return None for numeric metrics."
+      },
+      "camera_overlap": {
+        "description": "Floor camera partially overlaps entry camera FOV",
+        "required_handling": "Same person must NOT be counted twice across cameras",
+        "implementation_note": "Maintain a global visitor_id registry per store. When a new track appears in floor camera and OSNet embedding matches an active entry_camera track (cosine_sim > 0.80), reuse the same visitor_id — do not emit new ENTRY."
+      }
+    }
+  },
+
+  "event_schema_contract": {
+    "canonical_schema": {
+      "event_id": "uuid-v4 string — globally unique — use python uuid.uuid4()",
+      "store_id": "string — from store_layout.json e.g. STORE_BLR_002",
+      "camera_id": "string — e.g. CAM_ENTRY_01",
+      "visitor_id": "string — format VIS_xxxxxx — unique per visit session — reused on REENTRY",
+      "event_type": "enum — see event_type_catalogue below",
+      "timestamp": "ISO-8601 UTC string — clip_start_utc + frame_offset_seconds",
+      "zone_id": "string | null — null for ENTRY and EXIT events",
+      "dwell_ms": "integer — milliseconds; 0 for instantaneous events like ENTRY/EXIT",
+      "is_staff": "boolean — must be set by detection model, never default false without check",
+      "confidence": "float 0.0-1.0 — do NOT suppress low-confidence events — just emit with lower value",
+      "metadata": {
+        "queue_depth": "integer | null — only populate for BILLING_QUEUE_JOIN events",
+        "sku_zone": "string | null — zone label from store_layout.json",
+        "session_seq": "integer — ordinal position of this event in the visitor's session (starts at 1)"
+      }
+    },
+    "event_type_catalogue": {
+      "ENTRY": "Visitor crosses entry threshold inbound. Starts new session. Assign new visitor_id. zone_id=null.",
+      "EXIT": "Visitor crosses entry threshold outbound. Closes session. zone_id=null.",
+      "ZONE_ENTER": "Visitor enters a named zone. zone_id from store_layout.json.",
+      "ZONE_EXIT": "Visitor leaves a named zone.",
+      "ZONE_DWELL": "Visitor has been in zone continuously for 30+ seconds. Emit every 30s of continued dwell. dwell_ms = cumulative ms in zone.",
+      "BILLING_QUEUE_JOIN": "Visitor enters billing zone while queue_depth > 0. Populate metadata.queue_depth.",
+      "BILLING_QUEUE_ABANDON": "Visitor leaves billing zone before a POS transaction follows within 5-minute window. Requires POS correlation.",
+      "REENTRY": "Same visitor_id detected again after prior EXIT. Re-ID match confirmed. Do NOT emit ENTRY."
+    },
+    "validation_rules": [
+      "event_id must be unique across all events in the database (idempotency key)",
+      "timestamp must be parseable ISO-8601 UTC",
+      "confidence must be float between 0.0 and 1.0 inclusive",
+      "event_type must be one of the 8 defined types",
+      "dwell_ms must be non-negative integer",
+      "session_seq must start at 1 and increment per visitor per session"
+    ]
+  },
+
+  "architecture": {
+    "overview": "Four-stage pipeline: Detection Layer → Event Stream → Intelligence API → Live Dashboard. Each stage is independently runnable and testable.",
+    "technology_stack": {
+      "detection_model": "YOLOv8m (medium) via ultralytics — best accuracy/speed tradeoff at 1080p/15fps",
+      "tracker": "ByteTrack (built into ultralytics) — handles occlusion better than DeepSORT for retail crowds",
+      "re_id": "OSNet x1_0 pretrained on MSMT17 via torchreid — cross-camera person matching",
+      "api_framework": "FastAPI (Python 3.11+) — async, Pydantic validation, OpenAPI docs free",
+      "primary_database": "PostgreSQL 15 — ACID compliant, handles funnel/session queries",
+      "hot_cache": "Redis 7 — sub-millisecond reads for live metrics, pub/sub for dashboard",
+      "task_queue": "Celery + Redis — async video processing jobs",
+      "containerisation": "Docker + docker-compose — single command startup",
+      "dashboard": "FastAPI SSE (Server-Sent Events) + React frontend OR rich Python terminal dashboard",
+      "structured_logging": "structlog + python-json-logger — every request logs trace_id, store_id, endpoint, latency_ms, event_count, status_code",
+      "testing": "pytest + pytest-asyncio + httpx — coverage target >70%"
+    },
+    "system_diagram": {
+      "stage_1_detection": "CCTV clips → YOLOv8m detect persons → ByteTrack assign track_ids → OSNet extract embeddings → zone classifier → staff detector → event emitter → JSONL file",
+      "stage_2_event_stream": "JSONL events → POST /events/ingest (batch up to 500) → validation + deduplication → PostgreSQL events table → Redis pub/sub notification",
+      "stage_3_api": "FastAPI endpoints → query PostgreSQL for sessions/metrics → Redis for hot counters → return JSON responses",
+      "stage_4_dashboard": "Redis pub/sub → FastAPI SSE /dashboard/stream → React app or rich terminal — live metric updates"
+    },
+    "database_schema": {
+      "events_table": {
+        "columns": "event_id (UUID PK), store_id, camera_id, visitor_id, event_type, timestamp (TIMESTAMPTZ), zone_id, dwell_ms, is_staff, confidence, queue_depth, sku_zone, session_seq, ingested_at",
+        "indexes": ["store_id + timestamp", "visitor_id", "event_type", "store_id + event_type + timestamp"],
+        "unique_constraint": "event_id — enables idempotent ingest"
+      },
+      "sessions_table": {
+        "columns": "session_id (UUID PK), store_id, visitor_id, entry_time, exit_time, is_staff, purchased (bool), basket_value_inr, zone_sequence (JSONB), reentry_count",
+        "purpose": "Pre-aggregated sessions for fast funnel and conversion queries"
+      },
+      "pos_transactions_table": {
+        "columns": "transaction_id (PK), store_id, timestamp (TIMESTAMPTZ), basket_value_inr",
+        "purpose": "Loaded from CSV at startup; used for conversion correlation"
+      },
+      "anomalies_table": {
+        "columns": "anomaly_id (UUID PK), store_id, anomaly_type, severity, detected_at, resolved_at, suggested_action, metadata (JSONB)",
+        "purpose": "Persisted anomaly log for /anomalies endpoint"
+      }
+    }
+  },
+
+  "implementation_plan": {
+    "phase_order": [
+      "Phase 0: Project scaffold and docker-compose",
+      "Phase 1: Detection pipeline (Part A)",
+      "Phase 2: Intelligence API core (Part B)",
+      "Phase 3: Production hardening (Part C)",
+      "Phase 4: AI documentation (Part D)",
+      "Phase 5: Live dashboard (Part E bonus)"
+    ],
+
+    "phase_0_scaffold": {
+      "goal": "Runnable skeleton that passes the acceptance gate",
+      "tasks": [
+        "Create repo structure per suggested layout",
+        "Write docker-compose.yml with services: api, postgres, redis, worker",
+        "Write Dockerfile for api and pipeline",
+        "Create .env.example with all required env vars",
+        "Write README.md with 5-command setup"
+      ],
+      "docker_compose_services": {
+        "api": {
+          "image": "python:3.11-slim",
+          "command": "uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload",
+          "ports": ["8000:8000"],
+          "depends_on": ["postgres", "redis"],
+          "environment": ["DATABASE_URL", "REDIS_URL", "LOG_LEVEL"]
+        },
+        "postgres": {
+          "image": "postgres:15-alpine",
+          "volumes": ["postgres_data:/var/lib/postgresql/data"],
+          "environment": ["POSTGRES_DB=apexretail", "POSTGRES_USER=apex", "POSTGRES_PASSWORD=apex123"]
+        },
+        "redis": {
+          "image": "redis:7-alpine",
+          "ports": ["6379:6379"]
+        },
+        "worker": {
+          "build": ".",
+          "command": "celery -A app.core.celery_app worker --loglevel=info -Q video_processing",
+          "depends_on": ["redis", "postgres"]
+        },
+        "dashboard": {
+          "image": "node:20-alpine",
+          "command": "npm run dev",
+          "ports": ["3000:3000"],
+          "optional": true
+        }
+      },
+      "env_vars_required": {
+        "DATABASE_URL": "postgresql://apex:apex123@postgres:5432/apexretail",
+        "REDIS_URL": "redis://redis:6379/0",
+        "LOG_LEVEL": "INFO",
+        "STORE_LAYOUT_PATH": "/data/store_layout.json",
+        "POS_CSV_PATH": "/data/pos_transactions.csv",
+        "CLIPS_DIR": "/data/clips",
+        "EVENTS_OUTPUT_DIR": "/data/events",
+        "REENTRY_BUFFER_SECONDS": "300",
+        "REID_SIMILARITY_THRESHOLD": "0.82",
+        "CROSS_CAMERA_SIMILARITY_THRESHOLD": "0.80",
+        "ZONE_DWELL_EMIT_INTERVAL_MS": "30000",
+        "QUEUE_ABANDON_WINDOW_SECONDS": "300",
+        "POS_CORRELATION_WINDOW_SECONDS": "300",
+        "ANOMALY_QUEUE_SPIKE_THRESHOLD": "5",
+        "ANOMALY_DEAD_ZONE_MINUTES": "30",
+        "STALE_FEED_THRESHOLD_MINUTES": "10"
+      }
+    },
+
+    "phase_1_detection_pipeline": {
+      "goal": "Process CCTV clips, produce structured JSONL event files",
+      "entry_point": "pipeline/run.sh — processes all clips in CLIPS_DIR, writes JSONL to EVENTS_OUTPUT_DIR",
+      "files_to_create": {
+        "pipeline/detect.py": "Main orchestrator — iterates clips, calls tracker, zone classifier, emits events",
+        "pipeline/tracker.py": "ByteTrack wrapper + OSNet Re-ID + cross-camera deduplication",
+        "pipeline/zone_classifier.py": "Maps bounding box centroid to zone polygon from store_layout.json",
+        "pipeline/staff_detector.py": "Color histogram + optional VLM fallback for staff classification",
+        "pipeline/emit.py": "Event schema builder + JSONL writer + session_seq tracker",
+        "pipeline/pos_loader.py": "Loads pos_transactions.csv for BILLING_QUEUE_ABANDON correlation",
+        "pipeline/reentry_buffer.py": "5-minute embedding buffer for re-entry detection",
+        "pipeline/run.sh": "One-liner: python pipeline/detect.py --clips $CLIPS_DIR --output $EVENTS_OUTPUT_DIR"
+      },
+
+      "detect_py_algorithm": {
+        "step_1_load": "Load store_layout.json zones as Shapely polygons. Load POS transactions. Init YOLOv8m model.",
+        "step_2_per_clip": "For each clip: extract store_id and camera_id from filename pattern STORE_{X}_CAM_{Y}.mp4",
+        "step_3_frame_loop": "Process every 3rd frame (every 200ms at 15fps) to balance accuracy vs speed. Use clip start UTC + frame_index/fps as timestamp.",
+        "step_4_detection": "YOLOv8m inference on frame. Filter class=person only. Apply NMS. Keep detections confidence > 0.35 (NOT dropped — low conf emitted with confidence value).",
+        "step_5_tracking": "ByteTrack.update(detections) → returns tracked bounding boxes with track_id.",
+        "step_6_reid": "For each tracked box: crop person ROI, resize to 256x128, run OSNet extractor. Get 512-dim embedding. Normalize.",
+        "step_7_visitor_id_assignment": "Check embedding against active sessions (cosine_sim > 0.82 → same visitor). Check re-entry buffer (same threshold → REENTRY). Else assign new VIS_xxxxxx.",
+        "step_8_cross_camera_dedup": "If new visitor appears in non-entry camera, check global registry. If cosine_sim > 0.80 to known visitor, reuse visitor_id, do NOT emit ENTRY.",
+        "step_9_staff_detection": "For each new visitor_id: run staff_detector.classify(cropped_torso) → bool. Persist decision in staff_ids set.",
+        "step_10_zone_classification": "Map bbox centroid to zone polygon. Emit ZONE_ENTER on first frame in zone. Track dwell time. Emit ZONE_DWELL every 30s. Emit ZONE_EXIT on leave.",
+        "step_11_entry_exit": "On entry camera only: define horizontal line at door threshold. If track centroid crosses line top-to-bottom → ENTRY. Bottom-to-top → EXIT.",
+        "step_12_queue_logic": "On billing camera: count persons in queue polygon → queue_depth. On join while depth>0 → BILLING_QUEUE_JOIN. On leave polygon without POS in 300s → BILLING_QUEUE_ABANDON.",
+        "step_13_emit": "Build event dict per schema. Assign event_id = str(uuid4()). Write to JSONL file. Increment session_seq."
+      },
+
+      "staff_detection_algorithm": {
+        "method": "HSV color histogram on torso crop (upper 40% of bounding box)",
+        "steps": [
+          "Crop torso region from bounding box",
+          "Convert to HSV",
+          "Compute histogram on H and S channels",
+          "Compare to known staff uniform color ranges configured per store from store_layout.json",
+          "If dominant hue falls in staff_uniform_hue_range with saturation > threshold → is_staff=true",
+          "For ambiguous cases (confidence < 0.6): optionally call VLM with prompt: 'Is this person wearing a retail staff uniform? Respond JSON: {is_staff: bool, confidence: float}'"
+        ],
+        "fallback": "If no staff_uniform_hue defined in store_layout.json, default is_staff=false with confidence=0.5"
+      },
+
+      "re_id_algorithm": {
+        "model": "osnet_x1_0 pretrained on MSMT17 — best generalization for unseen retail environments",
+        "embedding_dim": 512,
+        "preprocessing": "resize to 256x128, normalize with ImageNet mean/std",
+        "matching": "cosine similarity between query embedding and gallery embeddings",
+        "thresholds": {
+          "same_session_match": 0.82,
+          "cross_camera_match": 0.80,
+          "re_entry_match": 0.82
+        },
+        "gallery_management": "Active gallery: embeddings for all currently-in-store visitors. Re-entry buffer: embeddings of exited visitors, TTL 300 seconds. Expired embeddings removed by background thread."
+      },
+
+      "performance_targets": {
+        "processing_speed": "Target 3-5x realtime on CPU (can use GPU if available). 20min clip should process in 4-7min.",
+        "entry_exit_accuracy_target": ">90% against ground truth",
+        "note": "Use frame_skip=3 (process every 3rd frame) to hit speed targets. Interpolate missed frames for dwell time."
+      }
+    },
+
+    "phase_2_api": {
+      "goal": "FastAPI application with all 6 endpoints — correct, production-aware, real-time",
+      "files_to_create": {
+        "app/main.py": "FastAPI app factory, lifespan, middleware, route registration, CORS",
+        "app/models.py": "Pydantic v2 models for all request/response schemas",
+        "app/routers/events.py": "POST /events/ingest",
+        "app/routers/stores.py": "GET /stores/{id}/metrics, /funnel, /heatmap, /anomalies",
+        "app/routers/health.py": "GET /health",
+        "app/services/ingestion.py": "Batch validation, deduplication, DB write",
+        "app/services/metrics.py": "Real-time metrics computation",
+        "app/services/funnel.py": "Conversion funnel with session deduplication",
+        "app/services/heatmap.py": "Zone frequency + dwell normalized 0-100",
+        "app/services/anomalies.py": "Anomaly detection: queue spike, conversion drop, dead zone",
+        "app/services/sessions.py": "Session builder from events — the single source of truth for session logic",
+        "app/core/database.py": "SQLAlchemy async engine, session factory",
+        "app/core/redis_client.py": "Redis connection, pub/sub helpers",
+        "app/core/logging.py": "structlog configuration with trace_id middleware",
+        "app/core/celery_app.py": "Celery app factory"
+      },
+
+      "endpoints": {
+        "POST_events_ingest": {
+          "path": "/events/ingest",
+          "request_body": "{ events: EventSchema[] } — array up to 500",
+          "response_200": "{ accepted: int, rejected: int, duplicates: int, errors: [{ event_id, reason }] }",
+          "response_422": "{ detail: [{ loc, msg, type }] }",
+          "response_503": "{ error: 'database_unavailable', message: string, trace_id: string }",
+          "behavior": [
+            "Validate each event against Pydantic EventSchema",
+            "Dedup by event_id using INSERT ... ON CONFLICT DO NOTHING",
+            "Write valid events to events table",
+            "Update Redis counters: store:{store_id}:visitor_count, store:{store_id}:last_event_ts",
+            "Publish to Redis channel store:{store_id}:events for SSE dashboard",
+            "Update sessions table via upsert logic in sessions service",
+            "Return partial success: rejected events listed with reason, accepted events counted",
+            "IDEMPOTENT: calling twice with same payload returns same result, accepted=0 on second call"
+          ],
+          "session_upsert_logic": "On ENTRY: INSERT session. On EXIT: UPDATE exit_time. On POS match: UPDATE purchased=true, basket_value_inr. On REENTRY: INSERT new session linked to prior visitor_id."
+        },
+
+        "GET_stores_metrics": {
+          "path": "/stores/{store_id}/metrics",
+          "response_200": {
+            "store_id": "string",
+            "as_of": "ISO-8601 timestamp",
+            "window": "today",
+            "unique_visitors": "integer — sessions where is_staff=false, no REENTRY double-count",
+            "conversion_rate": "float 0.0-1.0 — sessions_with_purchase / unique_visitor_sessions",
+            "avg_dwell_per_zone": "{ zone_id: float_ms } — average dwell_ms per zone, staff excluded",
+            "current_queue_depth": "integer — latest queue_depth from billing zone events",
+            "abandonment_rate": "float — BILLING_QUEUE_ABANDON / BILLING_QUEUE_JOIN",
+            "data_freshness_ms": "integer — milliseconds since last ingested event"
+          },
+          "implementation_notes": [
+            "Query sessions table WHERE store_id=X AND DATE(entry_time) = TODAY AND is_staff=false",
+            "Conversion rate: COUNT(purchased=true) / COUNT(*) — handle zero division → 0.0",
+            "avg_dwell_per_zone: JOIN events on visitor_id WHERE event_type=ZONE_DWELL AND is_staff=false GROUP BY zone_id",
+            "current_queue_depth: latest queue_depth from Redis hot counter, fallback to DB query",
+            "Never return null for numeric fields — always 0 or 0.0"
+          ]
+        },
+
+        "GET_stores_funnel": {
+          "path": "/stores/{store_id}/funnel",
+          "response_200": {
+            "store_id": "string",
+            "as_of": "ISO-8601",
+            "funnel_stages": [
+              { "stage": "ENTRY", "count": "integer", "pct_of_prev": 100.0 },
+              { "stage": "ZONE_VISIT", "count": "integer", "pct_of_prev": "float" },
+              { "stage": "BILLING_QUEUE", "count": "integer", "pct_of_prev": "float" },
+              { "stage": "PURCHASE", "count": "integer", "pct_of_prev": "float" }
+            ],
+            "session_count": "integer",
+            "reentry_sessions_excluded": "integer"
+          },
+          "implementation_notes": [
+            "SESSION is the unit — not raw events",
+            "ENTRY stage: COUNT(DISTINCT session_id) where is_staff=false",
+            "ZONE_VISIT stage: sessions that have at least one ZONE_ENTER event",
+            "BILLING_QUEUE stage: sessions with at least one BILLING_QUEUE_JOIN event",
+            "PURCHASE stage: sessions where purchased=true",
+            "REENTRY sessions: count sessions where session started with REENTRY event — exclude from ENTRY count to prevent double-counting"
+          ]
+        },
+
+        "GET_stores_heatmap": {
+          "path": "/stores/{store_id}/heatmap",
+          "response_200": {
+            "store_id": "string",
+            "zones": [
+              {
+                "zone_id": "string",
+                "zone_name": "string",
+                "visit_frequency": "integer",
+                "avg_dwell_ms": "float",
+                "normalized_score": "float 0-100",
+                "data_confidence": "HIGH | LOW",
+                "data_confidence_note": "LOW if fewer than 20 sessions in window"
+              }
+            ]
+          },
+          "normalization_formula": "normalized = (zone_score - min_score) / (max_score - min_score) * 100",
+          "zone_score_formula": "zone_score = visit_frequency * 0.4 + (avg_dwell_ms / max_avg_dwell_ms) * 0.6"
+        },
+
+        "GET_stores_anomalies": {
+          "path": "/stores/{store_id}/anomalies",
+          "response_200": {
+            "store_id": "string",
+            "as_of": "ISO-8601",
+            "active_anomalies": [
+              {
+                "anomaly_id": "uuid",
+                "anomaly_type": "BILLING_QUEUE_SPIKE | CONVERSION_DROP | DEAD_ZONE | STALE_FEED",
+                "severity": "INFO | WARN | CRITICAL",
+                "detected_at": "ISO-8601",
+                "description": "string",
+                "suggested_action": "string",
+                "metadata": {}
+              }
+            ]
+          },
+          "anomaly_rules": {
+            "BILLING_QUEUE_SPIKE": {
+              "trigger": "queue_depth > ANOMALY_QUEUE_SPIKE_THRESHOLD (env var, default 5)",
+              "severity": "CRITICAL",
+              "suggested_action": "Open additional billing counter or redirect staff immediately"
+            },
+            "CONVERSION_DROP": {
+              "trigger": "todays_conversion_rate < (7_day_avg_conversion_rate * 0.7)",
+              "severity": "WARN",
+              "suggested_action": "Review floor layout and billing queue — possible checkout friction",
+              "note": "Requires 7 days of historical data. If insufficient history: skip this check."
+            },
+            "DEAD_ZONE": {
+              "trigger": "No ZONE_ENTER events for a zone in the last ANOMALY_DEAD_ZONE_MINUTES",
+              "severity": "INFO",
+              "suggested_action": "Check zone display/signage — possible customer navigation issue"
+            },
+            "STALE_FEED": {
+              "trigger": "Last event timestamp for store > STALE_FEED_THRESHOLD_MINUTES ago",
+              "severity": "CRITICAL",
+              "suggested_action": "Check camera connectivity and pipeline health"
+            }
+          }
+        },
+
+        "GET_health": {
+          "path": "/health",
+          "response_200": {
+            "status": "healthy | degraded | unhealthy",
+            "version": "string",
+            "uptime_seconds": "integer",
+            "database": "connected | disconnected",
+            "redis": "connected | disconnected",
+            "stores": {
+              "STORE_BLR_002": {
+                "last_event_timestamp": "ISO-8601 | null",
+                "feed_status": "LIVE | STALE | NO_DATA",
+                "events_last_hour": "integer"
+              }
+            }
+          },
+          "response_503": "{ status: unhealthy, database: disconnected, redis: disconnected }",
+          "implementation_note": "This is the on-call engineer's first check. Implement actual DB ping and Redis ping — never fake it."
+        }
+      }
+    },
+
+    "phase_3_production_hardening": {
+      "structured_logging": {
+        "library": "structlog",
+        "middleware": "Add FastAPI middleware that generates trace_id (uuid4) per request, injects into context",
+        "log_fields_every_request": ["trace_id", "store_id", "endpoint", "method", "latency_ms", "status_code"],
+        "log_fields_ingest_only": ["event_count", "accepted", "rejected", "duplicates"],
+        "format": "JSON — one log line per request",
+        "sample_log": "{ \"trace_id\": \"abc123\", \"store_id\": \"STORE_BLR_002\", \"endpoint\": \"/stores/STORE_BLR_002/metrics\", \"method\": \"GET\", \"latency_ms\": 23, \"status_code\": 200 }"
+      },
+      "error_handling": {
+        "database_unavailable": "Return HTTP 503 with body: { error: 'database_unavailable', message: 'Service temporarily unavailable', trace_id: '...' }. No raw stack traces ever.",
+        "validation_error": "HTTP 422 with Pydantic error details per field",
+        "not_found": "HTTP 404 with { error: 'store_not_found', store_id: '...' }",
+        "global_exception_handler": "Catch all unhandled exceptions, log with trace_id, return 500 with trace_id only (no stack trace in response)"
+      },
+      "idempotency": {
+        "mechanism": "PostgreSQL unique constraint on event_id column",
+        "sql": "INSERT INTO events (...) VALUES (...) ON CONFLICT (event_id) DO NOTHING",
+        "test": "Call POST /events/ingest twice with identical payload → second call returns accepted=0, duplicates=N, HTTP 200"
+      },
+      "test_coverage": {
+        "target": ">70% statement coverage",
+        "required_test_files": {
+          "tests/test_pipeline.py": "Unit tests for detection event emission, schema validation, edge cases",
+          "tests/test_ingest.py": "Ingest endpoint: happy path, duplicates, malformed events, partial success, batch 500",
+          "tests/test_metrics.py": "Metrics computation: zero visitors, all staff, conversion rate, dwell avg",
+          "tests/test_funnel.py": "Funnel: session deduplication, re-entry exclusion, zero purchases",
+          "tests/test_anomalies.py": "Anomaly detection: queue spike, dead zone, stale feed",
+          "tests/test_health.py": "Health endpoint: all services up, DB down, Redis down"
+        },
+        "edge_cases_required": [
+          "empty store — zero events — all metrics return 0, no crash",
+          "all-staff clip — is_staff=true on all events — unique_visitors=0",
+          "zero purchases — conversion_rate=0.0 not null",
+          "re-entry in funnel — visitor counted once not twice",
+          "ingest 500 events in one batch — all accepted",
+          "ingest same event_id twice — second call counts as duplicate not error"
+        ],
+        "prompt_block_format": "Top of every test file must contain:\n# PROMPT: [exact prompt used to generate these tests]\n# CHANGES MADE: [what you manually changed/added after AI output]"
+      },
+      "readme_requirements": {
+        "setup_in_5_commands": [
+          "git clone <repo_url> && cd store-intelligence",
+          "cp .env.example .env  # edit paths to your dataset",
+          "docker compose up -d",
+          "docker compose exec api python -m app.core.init_db  # runs migrations",
+          "docker compose exec worker python pipeline/detect.py --clips /data/clips --output /data/events"
+        ],
+        "must_also_include": [
+          "How to feed detection output into API: python pipeline/ingest_events.py --events /data/events",
+          "How to run tests: docker compose exec api pytest --cov=app tests/",
+          "Dashboard URL if Part E implemented: http://localhost:3000",
+          "Health check URL: http://localhost:8000/health"
+        ]
+      }
+    },
+
+    "phase_4_ai_documentation": {
+      "DESIGN_md": {
+        "required_sections": [
+          "Architecture Overview (with ASCII or description diagram)",
+          "Technology Choices Summary",
+          "AI-Assisted Decisions (REQUIRED — minimum 2-3 specific examples with outcome)",
+          "Edge Case Handling Strategy",
+          "Known Limitations and Tradeoffs",
+          "Future Improvements"
+        ],
+        "ai_assisted_decisions_examples": {
+          "example_1": {
+            "decision": "ByteTrack over DeepSORT for tracking",
+            "ai_suggestion": "AI recommended DeepSORT as more established. Team evaluated ByteTrack handles low-confidence detections better (core to this problem). Chose ByteTrack. AI was overridden.",
+            "outcome": "ByteTrack reduced ID switches in partial occlusion scenarios by ~30% in test runs."
+          },
+          "example_2": {
+            "decision": "Event-driven session building on ingest vs batch recompute",
+            "ai_suggestion": "AI suggested batch recompute sessions on each GET /metrics request for simplicity. Team identified this would not scale to 40 live stores. Chose event-driven session upsert on ingest.",
+            "outcome": "GET /metrics response time <50ms even with 10k events per store."
+          },
+          "example_3": {
+            "decision": "OSNet MSMT17 vs Market1501 pretrained weights",
+            "ai_suggestion": "AI suggested Market1501 as most commonly cited. Research showed MSMT17 has 126k images vs Market1501's 32k — better generalization for unseen retail environments. Chose MSMT17.",
+            "outcome": "Better cross-camera matching on retail footage with varied lighting."
+          }
+        }
+      },
+      "CHOICES_md": {
+        "required_decisions": [
+          {
+            "decision_number": 1,
+            "topic": "Detection Model: YOLOv8m",
+            "options_considered": ["YOLOv8n (fast, less accurate)", "YOLOv8m (balanced)", "YOLOv8x (most accurate, slow)", "RT-DETR (transformer-based)", "MediaPipe (lightweight)"],
+            "ai_suggestion": "AI suggested YOLOv8x for best accuracy on 1080p footage.",
+            "choice": "YOLOv8m — balances accuracy at 1080p/15fps with CPU/GPU processing speed. YOLOv8x was 2.5x slower with <5% accuracy gain. For batch processing 20-min clips, YOLOv8m hits required throughput.",
+            "if_vlm_used": "Used Claude Vision API for staff detection on ambiguous cases (confidence < 0.6). Prompt: 'Is this person wearing a retail staff uniform? The image is a cropped torso from CCTV footage. Respond with JSON only: {is_staff: bool, confidence: float}'. Evaluated: worked well for clear uniform cases, unreliable for partial crops. Used as fallback only — not primary method."
+          },
+          {
+            "decision_number": 2,
+            "topic": "Event Schema Design",
+            "options_considered": ["Flat schema with all fields top-level", "Nested metadata object for optional fields", "Separate schemas per event type"],
+            "ai_suggestion": "AI suggested separate schemas per event type for strict typing.",
+            "choice": "Single unified schema with metadata object for optional fields. Reason: single Pydantic model simplifies validation, single DB table simplifies queries. Optional fields in metadata avoid nullable top-level columns.",
+            "tradeoff": "Slightly looser typing in metadata object, compensated by application-level validation per event_type."
+          },
+          {
+            "decision_number": 3,
+            "topic": "API Storage: PostgreSQL + Redis",
+            "options_considered": ["SQLite only (simple)", "PostgreSQL only", "PostgreSQL + Redis (hybrid)", "TimescaleDB"],
+            "ai_suggestion": "AI suggested TimescaleDB for time-series retail events.",
+            "choice": "PostgreSQL + Redis. TimescaleDB adds operational complexity for marginal benefit on this event volume (max ~10k events/store/day). PostgreSQL handles the analytical queries. Redis handles hot-path counters and pub/sub for dashboard. This is the proven pattern for this scale.",
+            "tradeoff": "Would migrate to TimescaleDB at 40-store scale with continuous high-volume ingestion."
+          }
+        ]
+      }
+    },
+
+    "phase_5_dashboard": {
+      "goal": "Live metric updating as events flow in — proves pipeline and API are genuinely connected",
+      "options": {
+        "option_a_terminal_rich": {
+          "library": "rich (Python)",
+          "description": "Terminal dashboard with live table showing per-store metrics, refresh every 2 seconds via Redis pub/sub",
+          "implementation": "dashboard/terminal_dashboard.py — subscribe to Redis channel store:*:events, update rich.table.Table on message received",
+          "score_potential": "Acceptable but lower score than web UI"
+        },
+        "option_b_web_sse": {
+          "description": "FastAPI Server-Sent Events endpoint + React frontend",
+          "backend": "GET /dashboard/stream — FastAPI EventSource endpoint, reads from Redis pub/sub, yields SSE events",
+          "frontend": "React app (Vite) — useEffect with EventSource connection to /dashboard/stream, render recharts LineChart for conversion_rate and bar chart for queue_depth",
+          "score_potential": "Higher score — web UI preferred",
+          "sse_endpoint_code_pattern": "async def stream(): async for msg in redis.subscribe('store:*:events'): yield f'data: {msg}\\n\\n'"
+        }
+      },
+      "recommended": "option_b_web_sse",
+      "minimum_metric_to_show": "conversion_rate updating in real-time as events are ingested",
+      "bonus_metrics_to_show": ["current_queue_depth per store", "unique_visitors today", "active anomalies count"]
+    }
+  },
+
+  "file_structure_contract": {
+    "store-intelligence": {
+      "pipeline": {
+        "detect.py": "Main detection orchestrator",
+        "tracker.py": "ByteTrack + OSNet Re-ID + cross-camera dedup",
+        "zone_classifier.py": "Shapely polygon zone mapping",
+        "staff_detector.py": "HSV histogram + optional VLM fallback",
+        "emit.py": "Event schema builder + JSONL writer",
+        "pos_loader.py": "POS CSV loader for conversion correlation",
+        "reentry_buffer.py": "TTL-based embedding buffer",
+        "ingest_events.py": "Script to POST JSONL events to API",
+        "run.sh": "One command: process all clips"
+      },
+      "app": {
+        "main.py": "FastAPI app factory + lifespan + middleware",
+        "models.py": "Pydantic v2 schemas for all request/response types",
+        "routers": {
+          "events.py": "POST /events/ingest",
+          "stores.py": "GET /stores/{id}/metrics, /funnel, /heatmap, /anomalies",
+          "health.py": "GET /health",
+          "dashboard.py": "GET /dashboard/stream (SSE)"
+        },
+        "services": {
+          "ingestion.py": "Batch validate, dedup, write to DB, update Redis",
+          "sessions.py": "Session upsert logic — single source of truth",
+          "metrics.py": "Real-time metrics queries",
+          "funnel.py": "Funnel computation with deduplication",
+          "heatmap.py": "Zone normalization 0-100",
+          "anomalies.py": "Anomaly detection rules engine"
+        },
+        "core": {
+          "database.py": "SQLAlchemy async engine + session factory",
+          "redis_client.py": "Redis connection + pub/sub helpers",
+          "logging.py": "structlog config + trace_id middleware",
+          "celery_app.py": "Celery factory",
+          "init_db.py": "Database migration / table creation script",
+          "config.py": "Pydantic Settings model reading from .env"
+        }
+      },
+      "tests": {
+        "conftest.py": "pytest fixtures: test_client, test_db, seed_events",
+        "test_pipeline.py": "Detection unit tests + prompt block header",
+        "test_ingest.py": "Ingest endpoint tests + prompt block header",
+        "test_metrics.py": "Metrics computation tests + prompt block header",
+        "test_funnel.py": "Funnel logic tests + prompt block header",
+        "test_anomalies.py": "Anomaly detection tests + prompt block header",
+        "test_health.py": "Health endpoint tests + prompt block header"
+      },
+      "dashboard": {
+        "src": {
+          "App.jsx": "Root React component",
+          "components": {
+            "MetricsCard.jsx": "Live conversion rate + visitors",
+            "QueueDepthChart.jsx": "Real-time bar chart",
+            "AnomalyFeed.jsx": "Active anomalies list"
+          },
+          "hooks": {
+            "useStoreMetrics.js": "SSE consumer hook"
+          }
+        },
+        "package.json": "vite + react + recharts dependencies"
+      },
+      "docs": {
+        "DESIGN.md": "Architecture + AI-assisted decisions — must be >250 words",
+        "CHOICES.md": "3 decisions with full reasoning — must be >250 words"
+      },
+      "docker-compose.yml": "All services: api, postgres, redis, worker, dashboard",
+      "Dockerfile": "Multi-stage: builder + runtime",
+      ".env.example": "All required env vars with safe defaults",
+      "README.md": "5-command setup + detection run instructions",
+      "requirements.txt": "All Python dependencies pinned"
+    }
+  },
+
+  "python_dependencies": {
+    "detection_pipeline": [
+      "ultralytics>=8.2.0",
+      "torchreid>=1.4.0",
+      "torch>=2.1.0",
+      "torchvision>=0.16.0",
+      "opencv-python-headless>=4.9.0",
+      "shapely>=2.0.0",
+      "numpy>=1.26.0",
+      "pandas>=2.2.0",
+      "Pillow>=10.0.0",
+      "scipy>=1.12.0"
+    ],
+    "api": [
+      "fastapi>=0.111.0",
+      "uvicorn[standard]>=0.29.0",
+      "pydantic>=2.7.0",
+      "pydantic-settings>=2.3.0",
+      "sqlalchemy[asyncio]>=2.0.0",
+      "asyncpg>=0.29.0",
+      "alembic>=1.13.0",
+      "redis[hiredis]>=5.0.0",
+      "celery[redis]>=5.4.0",
+      "structlog>=24.1.0",
+      "python-json-logger>=2.0.0",
+      "httpx>=0.27.0"
+    ],
+    "testing": [
+      "pytest>=8.0.0",
+      "pytest-asyncio>=0.23.0",
+      "pytest-cov>=5.0.0",
+      "httpx>=0.27.0",
+      "factory-boy>=3.3.0"
+    ],
+    "dashboard_optional": [
+      "rich>=13.7.0",
+      "websockets>=12.0"
+    ]
+  },
+
+  "critical_implementation_warnings": [
+    "NEVER return null for numeric metric fields — always 0 or 0.0",
+    "NEVER drop low-confidence detections — emit them with the actual confidence value",
+    "NEVER use datetime.utcnow() — use datetime.now(timezone.utc) in Python 3.11+",
+    "NEVER commit API keys or passwords to git — use .env only",
+    "NEVER emit raw Python stack traces in HTTP responses — catch all exceptions globally",
+    "ALWAYS deduplicate by event_id using DB unique constraint not application-level set",
+    "ALWAYS exclude is_staff=true events from all customer-facing metrics",
+    "ALWAYS handle division by zero in conversion_rate, abandonment_rate, pct_of_prev",
+    "ALWAYS include trace_id in every log line",
+    "ALWAYS use UTC for all timestamps — never local time",
+    "ALWAYS test with empty store scenario — it is a mandatory edge case in scoring",
+    "Re-entry detection: a REENTRY event reuses the same visitor_id — do NOT create a new session for counting purposes",
+    "Group entry: 3 people entering = 3 separate ENTRY events. Use IoU-based separation at entry line.",
+    "Cross-camera dedup: if same person appears on floor camera, reuse visitor_id, do NOT emit new ENTRY",
+    "The 5-minute POS correlation window is critical — implement as: visitor in billing zone ANY TIME in [transaction_time - 300s, transaction_time]"
+  ],
+
+  "quick_wins_for_extra_score": [
+    "Implement WebSocket endpoint in addition to SSE for dashboard — more robust",
+    "Add /stores/{id}/metrics?window=1h|24h|7d query param — shows forward thinking",
+    "Add Prometheus metrics endpoint /metrics — judges will notice production thinking",
+    "Implement database migrations with Alembic not just raw CREATE TABLE — production maturity signal",
+    "Add request_id to every log AND every error response body — on-call engineers love this",
+    "In CHOICES.md: explicitly state where AI was WRONG and you overrode it — this scores highest in Part D",
+    "Add data_confidence flag to /funnel endpoint too (not just /heatmap) — thoroughness",
+    "Create a sample_ingest.sh script that feeds sample_events.jsonl to the API immediately after startup — judges can verify instantly"
+  ],
+
+  "testing_strategy": {
+    "conftest_fixtures": {
+      "test_client": "AsyncClient(app=app, base_url='http://test') — use httpx async client",
+      "test_db": "Use separate test database or SQLite in-memory for unit tests",
+      "seed_events": "Factory function returning valid EventSchema instances",
+      "seed_store_session": "Factory creating a complete session: ENTRY + ZONE_ENTER + ZONE_DWELL + ZONE_EXIT + EXIT",
+      "seed_purchase_session": "As above + BILLING_QUEUE_JOIN + purchased=true POS record"
+    },
+    "assertion_py_mapping": {
+      "note": "The competition provides assertions.py with 10 test assertions. These are likely:",
+      "expected_assertions": [
+        "POST /events/ingest with valid events → 200, accepted > 0",
+        "POST /events/ingest with duplicate event_ids → duplicates = N, accepted = 0",
+        "POST /events/ingest with malformed event → 422 or partial rejection with error detail",
+        "GET /stores/STORE_BLR_002/metrics → 200, valid JSON with all required fields",
+        "GET /stores/STORE_BLR_002/metrics with zero events → 200, unique_visitors=0",
+        "GET /stores/STORE_BLR_002/funnel → 200, funnel_stages has 4 entries",
+        "GET /stores/STORE_BLR_002/heatmap → 200, zones array non-null",
+        "GET /stores/STORE_BLR_002/anomalies → 200, active_anomalies is array",
+        "GET /health → 200, status field present",
+        "is_staff=true events are excluded from unique_visitors count"
+      ]
+    }
+  },
+
+  "resume_context": {
+    "how_to_resume_with_ai": "Paste this entire file + say: 'I have completed [X]. Current state: [describe]. Continue with [Y].'",
+    "stage_completion_checklist": {
+      "phase_0_scaffold": "[ ] docker-compose.yml [ ] Dockerfile [ ] .env.example [ ] README skeleton [ ] repo structure created",
+      "phase_1_detection": "[ ] detect.py [ ] tracker.py [ ] zone_classifier.py [ ] staff_detector.py [ ] emit.py [ ] reentry_buffer.py [ ] run.sh [ ] tested against sample_events.jsonl",
+      "phase_2_api_core": "[ ] FastAPI app [ ] POST /events/ingest [ ] GET /metrics [ ] GET /funnel [ ] GET /heatmap [ ] GET /anomalies [ ] GET /health [ ] Pydantic models [ ] DB schema",
+      "phase_3_hardening": "[ ] structlog middleware [ ] trace_id on every request [ ] 503 on DB unavailable [ ] idempotency test passing [ ] test coverage >70%",
+      "phase_4_docs": "[ ] DESIGN.md >250 words with AI-assisted decisions [ ] CHOICES.md >250 words with 3 decisions [ ] prompt blocks in all test files",
+      "phase_5_dashboard": "[ ] SSE endpoint [ ] React or terminal dashboard [ ] live metric updating [ ] dashboard URL in README"
+    },
+    "common_blockers_and_solutions": {
+      "torchreid_install_fails": "pip install torchreid — if fails, use: pip install git+https://github.com/KaiyangZhou/deep-person-reid.git. Requires torch pre-installed.",
+      "asyncpg_not_found": "Ensure asyncpg is in requirements.txt AND Dockerfile installs it. SQLAlchemy async requires asyncpg for PostgreSQL.",
+      "redis_pubsub_sse": "Use aioredis or redis.asyncio for async pub/sub. Pattern: async for message in pubsub.listen(): if message['type'] == 'message': yield f'data: {message[\"data\"]}\\n\\n'",
+      "yolov8_model_download": "First run downloads model weights. In Docker, pre-download in Dockerfile: RUN python -c \"from ultralytics import YOLO; YOLO('yolov8m.pt')\"",
+      "timestamp_from_clip": "Compute: clip_start_utc (parse from filename or use file mtime) + timedelta(seconds=frame_index/fps). Store clip_start_utc as metadata in detect.py args.",
+      "shapely_zone_polygon": "store_layout.json zone coordinates → shapely.geometry.Polygon(coords). Point-in-polygon: polygon.contains(Point(cx, cy)) where cx,cy is bbox centroid in frame pixel coords. Normalize: cx = bbox_cx / frame_width * layout_width."
+    }
+  }
+}
